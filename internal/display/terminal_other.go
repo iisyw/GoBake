@@ -30,4 +30,4 @@ func getTerminalWidth() int {
 	}
 
 	return width
-} 
+}

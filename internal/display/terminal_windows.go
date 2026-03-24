@@ -39,4 +39,4 @@ func getTerminalWidth() int {
 	}
 
 	return int(csbi.window.right - csbi.window.left + 1)
-} 
+}

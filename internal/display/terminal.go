@@ -17,7 +17,7 @@ const (
 	BlinkRapid = "\033[6m"
 	Reverse    = "\033[7m"
 	Hidden     = "\033[8m"
-	
+
 	Black   = "\033[30m"
 	Red     = "\033[31m"
 	Green   = "\033[32m"
@@ -52,7 +52,7 @@ func isColorEnabled() bool {
 	if err != nil {
 		return false
 	}
-	
+
 	// 检查是否是终端
 	return (fileInfo.Mode() & os.ModeCharDevice) != 0
 }
@@ -66,7 +66,7 @@ func GetTerminalWidth() int {
 func PrintCenteredTitle(title string) {
 	width := GetTerminalWidth()
 	coloredTitle := colorize(title, Bold+Cyan)
-	
+
 	titleWidth := 0
 	for _, r := range title {
 		if r > 0x7F {

@@ -8,11 +8,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 
 	"gobake/internal/builder"
 	"gobake/internal/display"
 )
+
+type goCommandOption struct {
+	Name    string
+	Version string
+}
 
 // 获取Go环境变量
 func getGoEnv(name string) string {
@@ -57,23 +63,229 @@ func printCurrentEnv() {
 	display.PrintFieldValue("CGO_ENABLED", cgoEnabled)
 }
 
+func runGoCommand(name string, args ...string) (string, error) {
+	cmd := exec.Command(name, args...)
+	var out bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg != "" {
+			return "", fmt.Errorf("%v: %s", err, errMsg)
+		}
+		return "", err
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+func detectGoVersion(name string) string {
+	output, err := runGoCommand(name, "version")
+	if err != nil || output == "" {
+		return "版本信息获取失败"
+	}
+	return output
+}
+
+func isGoCommandName(name string) bool {
+	if name == "go" || name == "go.exe" {
+		return true
+	}
+
+	base := strings.TrimSuffix(name, ".exe")
+	if !strings.HasPrefix(base, "go") || len(base) <= 2 {
+		return false
+	}
+
+	for _, r := range base[2:] {
+		if (r < '0' || r > '9') && r != '.' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func discoverGoCommands() []goCommandOption {
+	seen := make(map[string]bool)
+	var options []goCommandOption
+
+	addCommand := func(name string) {
+		if seen[name] {
+			return
+		}
+		if _, err := exec.LookPath(name); err != nil {
+			return
+		}
+		seen[name] = true
+		options = append(options, goCommandOption{
+			Name:    name,
+			Version: detectGoVersion(name),
+		})
+	}
+
+	addCommand("go")
+
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if isGoCommandName(name) {
+				addCommand(strings.TrimSuffix(name, ".exe"))
+			}
+		}
+	}
+
+	sort.Slice(options, func(i, j int) bool {
+		if options[i].Name == "go" {
+			return true
+		}
+		if options[j].Name == "go" {
+			return false
+		}
+		return options[i].Name < options[j].Name
+	})
+
+	return options
+}
+
+func validateStartup(currentDir string) error {
+	goModPath := filepath.Join(currentDir, "go.mod")
+	if _, err := os.Stat(goModPath); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("当前目录不是 Go Module 项目，未找到 go.mod")
+		}
+		return fmt.Errorf("检查 go.mod 失败: %v", err)
+	}
+
+	if _, err := exec.LookPath("go"); err != nil {
+		return fmt.Errorf("未找到默认 Go 命令 'go'，请先安装 Go 或检查 PATH")
+	}
+
+	return nil
+}
+
+func validateBuildConfig(config builder.BuildConfig) error {
+	if _, err := exec.LookPath(config.GoCommand); err != nil {
+		return fmt.Errorf("未找到 Go 命令 %q，请检查 PATH 或重新选择", config.GoCommand)
+	}
+
+	if err := os.MkdirAll(config.OutputDir, 0755); err != nil {
+		return fmt.Errorf("输出目录不可用: %v", err)
+	}
+
+	packageName, err := runGoCommand(config.GoCommand, "list", "-f", "{{.Name}}", ".")
+	if err != nil {
+		return fmt.Errorf("当前目录不是可直接构建的 Go 包: %v", err)
+	}
+	if packageName != "main" {
+		return fmt.Errorf("当前目录包名为 %q，不是可直接构建的 main 包", packageName)
+	}
+
+	return nil
+}
+
+func printStartupChecks(currentDir string) error {
+	display.PrintSubSection("启动检查")
+	if err := validateStartup(currentDir); err != nil {
+		display.PrintError(err.Error())
+		return err
+	}
+
+	display.PrintSuccess("已检测到 go.mod")
+	display.PrintSuccess("默认 Go 命令可用: go")
+	return nil
+}
+
+func printPreBuildChecks(config builder.BuildConfig) error {
+	display.PrintSubSection("构建前检查")
+	if err := validateBuildConfig(config); err != nil {
+		display.PrintError(err.Error())
+		return err
+	}
+
+	display.PrintSuccess(fmt.Sprintf("Go 命令可用: %s", config.GoCommand))
+	display.PrintSuccess(fmt.Sprintf("输出目录可用: %s", config.OutputDir))
+
+	if config.CGOEnabled {
+		for _, platform := range config.Platforms {
+			if platform.OS != runtime.GOOS || platform.Arch != runtime.GOARCH {
+				display.PrintWarning("已启用 CGO，跨平台构建可能需要额外的交叉编译工具链")
+				break
+			}
+		}
+	}
+
+	return nil
+}
+
+func formatFileSize(size int64) string {
+	if size <= 0 {
+		return "-"
+	}
+
+	units := []string{"B", "KB", "MB", "GB"}
+	value := float64(size)
+	unitIndex := 0
+	for value >= 1024 && unitIndex < len(units)-1 {
+		value /= 1024
+		unitIndex++
+	}
+
+	if unitIndex == 0 {
+		return fmt.Sprintf("%d %s", size, units[unitIndex])
+	}
+	return fmt.Sprintf("%.2f %s", value, units[unitIndex])
+}
+
+func printBuildSummary(summary builder.BuildSummary) {
+	display.PrintSection("构建结果总结")
+	display.PrintFieldValue("总平台数", fmt.Sprintf("%d", len(summary.Results)))
+	display.PrintFieldValue("成功数量", fmt.Sprintf("%d", summary.SuccessCount()))
+	display.PrintFieldValue("失败数量", fmt.Sprintf("%d", summary.FailureCount()))
+	display.PrintFieldValue("总耗时", summary.TotalDuration.String())
+
+	for _, result := range summary.Results {
+		display.PrintSubDivider()
+		display.PrintHeader(fmt.Sprintf("%s/%s", result.Platform.OS, result.Platform.Arch))
+		if result.Error != nil {
+			display.PrintError(result.Error.Error())
+			continue
+		}
+		display.PrintSuccess("构建成功")
+		display.PrintFieldValue("产物路径", result.OutputPath)
+		display.PrintFieldValue("文件大小", formatFileSize(result.Size))
+		display.PrintFieldValue("耗时", result.Duration.String())
+	}
+}
+
 // StartInteractiveBuild 启动交互式构建过程
 func StartInteractiveBuild() error {
+	// 获取当前目录名作为包名
+	currentDir, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("获取当前目录失败: %v", err)
+	}
+
 	// 在开始时立即显示当前环境
 	display.PrintSection("GoBake 多平台构建工具")
 	display.PrintHighlight("版本: 1.0.0")
+
+	if err := printStartupChecks(currentDir); err != nil {
+		return err
+	}
 
 	printCurrentEnv()
 
 	config := builder.BuildConfig{
 		OutputDir: "./build",
 		GoCommand: "go", // 默认使用标准的go命令
-	}
-
-	// 获取当前目录名作为包名
-	currentDir, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("获取当前目录失败: %v", err)
 	}
 	config.PackageName = filepath.Base(currentDir)
 
@@ -142,17 +354,27 @@ func StartInteractiveBuild() error {
 		}
 	}
 
-	// 3. 询问使用哪个Go命令
+	// 3. 选择使用哪个Go命令
 	display.PrintSubSection("配置Go命令")
-	display.PrintPrompt(fmt.Sprintf("是否使用默认Go命令? (当前: %s, Y/n): ", config.GoCommand))
-	if answer, _ := reader.ReadString('\n'); strings.TrimSpace(strings.ToLower(answer)) == "n" {
-		display.PrintInfo("您可以指定使用特定的Go版本命令，例如go120、go123等")
-		display.PrintInputPrompt("请输入Go命令: ")
-		if customCmd, err := reader.ReadString('\n'); err == nil {
-			customCmd = strings.TrimSpace(customCmd)
-			if customCmd != "" {
-				config.GoCommand = customCmd
-			}
+	goCommands := discoverGoCommands()
+	if len(goCommands) == 0 {
+		return fmt.Errorf("未发现可用的 Go 命令")
+	}
+
+	display.PrintHeader("已发现的 Go 命令:")
+	for index, option := range goCommands {
+		display.PrintInfo("%d. %s (%s)", index+1, option.Name, option.Version)
+	}
+	display.PrintEmptyLine()
+	display.PrintInputPrompt(fmt.Sprintf("请选择 Go 命令编号 (默认: 1 即 %s): ", goCommands[0].Name))
+	selection, _ := reader.ReadString('\n')
+	selection = strings.TrimSpace(selection)
+	if selection != "" {
+		var selectedIndex int
+		if _, err := fmt.Sscanf(selection, "%d", &selectedIndex); err == nil && selectedIndex >= 1 && selectedIndex <= len(goCommands) {
+			config.GoCommand = goCommands[selectedIndex-1].Name
+		} else {
+			display.PrintWarning("输入无效，将使用默认 Go 命令")
 		}
 	}
 	display.PrintSuccess(fmt.Sprintf("Go命令设置为: %s", config.GoCommand))
@@ -238,13 +460,23 @@ func StartInteractiveBuild() error {
 		return nil // 或者可以设置一个默认值
 	}
 
+	if config.BuildAllPlatforms {
+		config.Platforms = builder.SupportedPlatforms
+	}
+
+	if err := printPreBuildChecks(config); err != nil {
+		return err
+	}
+
 	// 创建并执行构建器
 	b := builder.NewBuilder(config)
 
 	display.PrintSection("开始构建过程")
-	if err := b.Build(); err != nil {
-		display.PrintError(err.Error())
-		return err
+	summary, buildErr := b.Build()
+	printBuildSummary(summary)
+	if buildErr != nil {
+		display.PrintError(buildErr.Error())
+		return buildErr
 	}
 
 	display.PrintSection("构建完成")
