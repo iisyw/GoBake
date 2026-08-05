@@ -366,15 +366,19 @@ func StartInteractiveBuild() error {
 		display.PrintInfo("%d. %s (%s)", index+1, option.Name, option.Version)
 	}
 	display.PrintEmptyLine()
-	display.PrintInputPrompt(fmt.Sprintf("请选择 Go 命令编号 (默认: 1 即 %s): ", goCommands[0].Name))
+	display.PrintInputPrompt(fmt.Sprintf("请选择 Go 命令编号（回车选默认 %s，输序号，或直接输入命令名/路径）: ", goCommands[0].Name))
 	selection, _ := reader.ReadString('\n')
 	selection = strings.TrimSpace(selection)
 	if selection != "" {
 		var selectedIndex int
 		if _, err := fmt.Sscanf(selection, "%d", &selectedIndex); err == nil && selectedIndex >= 1 && selectedIndex <= len(goCommands) {
 			config.GoCommand = goCommands[selectedIndex-1].Name
+		} else if _, err := exec.LookPath(selection); err == nil {
+			// 直接输入的命令名/路径，可执行则使用
+			config.GoCommand = selection
+			display.PrintInfo("使用自定义 Go 命令: %s", selection)
 		} else {
-			display.PrintWarning("输入无效，将使用默认 Go 命令")
+			display.PrintWarning("未找到该 Go 命令，将使用默认 Go 命令")
 		}
 	}
 	display.PrintSuccess(fmt.Sprintf("Go命令设置为: %s", config.GoCommand))
