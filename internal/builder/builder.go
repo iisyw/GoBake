@@ -43,6 +43,8 @@ type BuildConfig struct {
 	PackageName       string
 	BuildAllPlatforms bool
 	GoCommand         string // 存储用户选择的go命令，如go、go120、go123等
+	Version           string // 自动生成或指定的版本号
+	VersionSymbol     string // 自动探测或指定的 -X 变量路径
 }
 
 // BuildResult 表示单个平台的构建结果
@@ -113,6 +115,13 @@ type Builder struct {
 
 // NewBuilder 创建新的构建器实例
 func NewBuilder(config BuildConfig) *Builder {
+	if config.VersionSymbol == "" && config.Version == "" {
+		if targets, err := DetectVersionTargets("."); err == nil && len(targets) > 0 {
+			config.VersionSymbol = targets[0].Symbol()
+			config.Version = GenerateBuildVersion(".")
+		}
+	}
+
 	return &Builder{
 		config: config,
 		originalEnv: map[string]string{
@@ -121,6 +130,13 @@ func NewBuilder(config BuildConfig) *Builder {
 			"CGO_ENABLED": getGoEnv("CGO_ENABLED"),
 		},
 	}
+}
+
+func (b *Builder) buildLDFlags() string {
+	if b.config.VersionSymbol != "" && b.config.Version != "" {
+		return fmt.Sprintf("-w -s -X '%s=%s'", b.config.VersionSymbol, b.config.Version)
+	}
+	return "-w -s"
 }
 
 // Build 执行构建过程
@@ -133,6 +149,10 @@ func (b *Builder) Build() (BuildSummary, error) {
 	display.PrintInfo("创建输出目录: %s", b.config.OutputDir)
 	if err := os.MkdirAll(b.config.OutputDir, 0755); err != nil {
 		return summary, fmt.Errorf("创建输出目录失败: %v", err)
+	}
+
+	if b.config.VersionSymbol != "" && b.config.Version != "" {
+		display.PrintSuccess(fmt.Sprintf("自动注入版本号: %s (%s)", b.config.Version, b.config.VersionSymbol))
 	}
 
 	// 如果选择构建所有平台
@@ -215,9 +235,10 @@ func (b *Builder) buildForPlatform(platform Platform) BuildResult {
 	outputPath := filepath.Join(b.config.OutputDir, outputName)
 
 	// 执行构建命令
-	cmdStr := fmt.Sprintf("%s build -ldflags \"-w -s\" -o \"%s\"", b.config.GoCommand, outputPath)
+	ldflags := b.buildLDFlags()
+	cmdStr := fmt.Sprintf("%s build -ldflags %q -o %q", b.config.GoCommand, ldflags, outputPath)
 	display.PrintCommand(cmdStr)
-	cmd := exec.Command(b.config.GoCommand, "build", "-ldflags", "-w -s", "-o", outputPath)
+	cmd := exec.Command(b.config.GoCommand, "build", "-ldflags", ldflags, "-o", outputPath)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
